@@ -36,6 +36,8 @@ pub(crate) struct UsernameParamsConfig {
     http_port: u16,
     /// default port for SOCKS5 proxy upstream selection
     socks5_port: u16,
+    /// optional key name whose value overrides http_port/socks5_port per-request
+    key_for_port: String,
     /// if true, only the base part before '+' is used for auth username
     strip_suffix_for_auth: bool,
 }
@@ -54,6 +56,7 @@ impl UsernameParamsConfig {
             domain_suffix: String::new(),
             http_port: 10000,
             socks5_port: 10001,
+            key_for_port: String::new(),
             strip_suffix_for_auth: true,
         }
     }
@@ -123,6 +126,10 @@ impl UsernameParamsConfig {
                     .context(format!("invalid u16 port value for key {k}"))?;
                 Ok(())
             }
+            "key_for_port" => {
+                self.key_for_port = g3_yaml::value::as_string(v)?;
+                Ok(())
+            }
             "strip_suffix_for_auth" | "auth_strip_suffix" => {
                 self.strip_suffix_for_auth = g3_yaml::value::as_bool(v)?;
                 Ok(())
@@ -149,6 +156,9 @@ impl UsernameParamsConfig {
 
         if !self.resolve_sticky_key.is_empty() {
             self.known_keys.insert(self.resolve_sticky_key.clone());
+        }
+        if !self.key_for_port.is_empty() {
+            self.known_keys.insert(self.key_for_port.clone());
         }
         Ok(())
     }
@@ -244,6 +254,19 @@ impl UsernameParamsConfig {
                 }
             }
         }
+
+        // Override port from username params if key_for_port is configured
+        let port = if !self.key_for_port.is_empty() {
+            if let Some(port_str) = params.get(self.key_for_port.as_str()) {
+                port_str
+                    .parse::<u16>()
+                    .context(format!("invalid port value '{}' for key_for_port", port_str))?
+            } else {
+                port
+            }
+        } else {
+            port
+        };
 
         let mut host = self
             .keys_for_host
@@ -547,6 +570,35 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(ups.addr.host().to_string(), "bar-o123");
+    }
+
+    #[test]
+    fn parse_key_for_port() {
+        let value = yaml_doc!(
+            r#"
+                keys_for_host: ["host"]
+                key_for_port: "port"
+                require_hierarchy: false
+                reject_unknown_keys: false
+                http_port: 3128
+            "#
+        );
+        let c = UsernameParamsConfig::parse(&value).unwrap();
+
+        // port override from username param
+        let ups = c
+            .parse_egress_upstream_http("user+host=proxy.example.com+port=14382")
+            .unwrap()
+            .unwrap();
+        assert_eq!(ups.addr.host().to_string(), "proxy.example.com");
+        assert_eq!(ups.addr.port(), 14382);
+
+        // no port param — falls back to http_port default
+        let ups = c
+            .parse_egress_upstream_http("user+host=proxy.example.com")
+            .unwrap()
+            .unwrap();
+        assert_eq!(ups.addr.port(), 3128);
     }
 
     #[test]
